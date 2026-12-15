@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.content.pm.ServiceInfo
 
 class SpeedMonitorService : Service() {
@@ -63,8 +64,18 @@ class SpeedMonitorService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        if (!startAsForeground(createNotification(null))) {
+            // Both the explicit specialUse start and the manifest-declared
+            // fallback were rejected (for example a background-start
+            // restriction). Clear the running state instead of crashing or
+            // leaving the UI believing monitoring is active.
+            store.isRunning = false
+            store.latestRates = null
+            broadcastRates(null)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         store.isRunning = true
-        startAsForeground(createNotification(null))
         handler.removeCallbacks(sampleRunnable)
         previousCounters = null
         handler.post(sampleRunnable)
@@ -87,12 +98,37 @@ class SpeedMonitorService : Service() {
         stopSelf()
     }
 
-    private fun startAsForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    /**
+     * Starts the service in the foreground, returning false instead of
+     * crashing when Android rejects the start.
+     *
+     * On API 34+ the explicit specialUse type is tried first (the type this
+     * service declares in the manifest, with its subtype property). If that
+     * call throws - SecurityException for a type/permission mismatch, or
+     * ForegroundServiceStartNotAllowedException when the start is not
+     * permitted from the current state - the untyped call is tried as a
+     * fallback, which lets Android use the manifest-declared type. Below
+     * API 34 only the untyped call exists for this service. The caller
+     * clears the running state when every attempt fails.
+     */
+    private fun startAsForeground(notification: Notification): Boolean {
+        for (mode in SpeedForegroundStartPolicy.attempts(Build.VERSION.SDK_INT)) {
+            try {
+                when (mode) {
+                    ForegroundStartMode.SPECIAL_USE -> startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                    )
+                    ForegroundStartMode.MANIFEST_DECLARED ->
+                        startForeground(NOTIFICATION_ID, notification)
+                }
+                return true
+            } catch (error: Exception) {
+                Log.w(TAG, "startForeground failed for mode=$mode", error)
+            }
         }
+        return false
     }
 
     private fun createNotificationChannel() {
@@ -149,6 +185,7 @@ class SpeedMonitorService : Service() {
         const val EXTRA_DOWNLOAD = "download_bps"
         const val EXTRA_UPLOAD = "upload_bps"
         const val ACTION_STOP = "com.itsmebillah.appinternetcontrol.STOP_SPEED_MONITOR"
+        private const val TAG = "SpeedMonitorService"
         private const val CHANNEL_ID = "live_network_speed"
         private const val NOTIFICATION_ID = 2401
         private const val STOP_REQUEST_CODE = 2402
